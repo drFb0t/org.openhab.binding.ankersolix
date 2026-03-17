@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.reflect.TypeToken;
 
 @NonNullByDefault
@@ -264,6 +265,13 @@ public class AnkerSolixApiClient {
         return authenticated && auth.hasToken() && !auth.isTokenExpired();
     }
 
+    /**
+     * Get remaining seconds until auth token expires (60s grace period included).
+     */
+    public long getTimeToExpirySeconds() {
+        return auth.getSecondsToExpiry();
+    }
+
     // --- Private helpers ---
 
     private <T> T postAuthenticated(String endpoint, JsonObject body, Type responseType) throws Exception {
@@ -290,6 +298,64 @@ public class AnkerSolixApiClient {
         }
     }
 
+    /**
+     * Sanitize request body for logging (removes passwords, tokens, keys)
+     */
+    private String sanitizeRequestBodyForLogging(JsonObject body) {
+        if (body == null) {
+            return "null";
+        }
+
+        JsonObject sanitized = body.deepCopy();
+
+        // Remove sensitive fields
+        sanitized.remove("password");
+        sanitized.remove("email");
+        if (sanitized.has("client_secret_info")) {
+            JsonObject clientSecret = sanitized.getAsJsonObject("client_secret_info");
+            clientSecret.addProperty("public_key", "[REDACTED]");
+        }
+
+        // Remove whitespace for compact logging
+        String result = sanitized.toString();
+        return result.replaceAll("\\s+", "");
+    }
+
+    /**
+     * Sanitize response body for logging (removes auth tokens, user data)
+     */
+    private String sanitizeResponseBodyForLogging(String responseBody) {
+        if (responseBody == null || responseBody.isEmpty()) {
+            return "null";
+        }
+
+        try {
+            JsonObject json = JsonParser.parseString(responseBody).getAsJsonObject();
+
+            // Sanitize response data
+            if (json.has("data")) {
+                JsonObject data = json.getAsJsonObject("data");
+                if (data.has("auth_token")) {
+                    data.addProperty("auth_token", "[REDACTED]");
+                }
+                if (data.has("user_id")) {
+                    data.addProperty("user_id", "[REDACTED]");
+                }
+                if (data.has("email")) {
+                    data.addProperty("email", "[REDACTED]");
+                }
+                if (data.has("nick_name")) {
+                    data.addProperty("nick_name", "[REDACTED]");
+                }
+            }
+
+            return json.toString();
+        } catch (Exception e) {
+            // If parsing fails, return generic message
+            return "[response body parsing failed]";
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private <T> ApiResponse<T> postRequest(String endpoint, JsonObject body, Type responseType,
             boolean withAuth) throws Exception {
@@ -298,7 +364,11 @@ public class AnkerSolixApiClient {
         String url = baseUrl + "/" + endpoint;
         String jsonBody = gson.toJson(body);
 
-        logger.trace("POST {} body={}", endpoint, jsonBody);
+        // Log with sanitized body (credentials removed)
+        if (logger.isTraceEnabled()) {
+            logger.trace("POST {} body_size={} sanitized={}", endpoint, jsonBody.length(),
+                    sanitizeRequestBodyForLogging(body));
+        }
 
         Request request = httpClient.newRequest(url)
                 .method(HttpMethod.POST)
@@ -319,7 +389,11 @@ public class AnkerSolixApiClient {
         int statusCode = httpResponse.getStatus();
         String responseBody = httpResponse.getContentAsString();
 
-        logger.trace("Response {} status={} body={}", endpoint, statusCode, responseBody);
+        // Log with sanitized response (tokens removed)
+        if (logger.isTraceEnabled()) {
+            logger.trace("Response {} status={} body_size={} sanitized={}", endpoint, statusCode,
+                    responseBody.length(), sanitizeResponseBodyForLogging(responseBody));
+        }
 
         if (statusCode == 429) {
             logger.warn("Rate limited (429), waiting 65 seconds...");

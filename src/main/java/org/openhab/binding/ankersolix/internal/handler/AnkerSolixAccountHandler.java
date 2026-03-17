@@ -44,12 +44,15 @@ public class AnkerSolixAccountHandler extends BaseBridgeHandler implements MqttM
 
     /** Re-fetch MQTT certificates every 5 minutes to prevent expiry. */
     private static final int MQTT_REFRESH_INTERVAL_MINUTES = 5;
+    /** Pre-emptive auth token refresh every 12 hours (before 24h expiry). */
+    private static final int AUTH_REFRESH_INTERVAL_HOURS = 12;
 
     private final HttpClient httpClient;
     private @Nullable AnkerSolixApiClient apiClient;
     private @Nullable AnkerSolixMqttClient mqttClient;
     private @Nullable ScheduledFuture<?> pollingJob;
     private @Nullable ScheduledFuture<?> mqttRefreshJob;
+    private @Nullable ScheduledFuture<?> authRefreshJob;
     private final Map<String, SolarbankHandler> childHandlers = new ConcurrentHashMap<>();
 
     private int pollCount = 0;
@@ -112,6 +115,10 @@ public class AnkerSolixAccountHandler extends BaseBridgeHandler implements MqttM
             int interval = Math.max(60, config.restPollingInterval);
             pollingJob = scheduler.scheduleWithFixedDelay(this::poll, 5, interval, TimeUnit.SECONDS);
 
+            // Schedule pre-emptive auth token refresh (every 12 hours, well before 24h expiry)
+            authRefreshJob = scheduler.scheduleWithFixedDelay(this::refreshAuthToken,
+                    AUTH_REFRESH_INTERVAL_HOURS, AUTH_REFRESH_INTERVAL_HOURS, TimeUnit.HOURS);
+
             // Initialize MQTT if enabled
             if (config.enableMqtt) {
                 scheduler.schedule(this::initializeMqtt, 10, TimeUnit.SECONDS);
@@ -157,6 +164,28 @@ public class AnkerSolixAccountHandler extends BaseBridgeHandler implements MqttM
     }
 
     /**
+     * Proactively refresh auth token before natural expiry.
+     * Scheduled every 12 hours to ensure token doesn't expire during operation.
+     */
+    private void refreshAuthToken() {
+        AnkerSolixApiClient client = this.apiClient;
+        if (client == null) {
+            return;
+        }
+
+        try {
+            long timeToExpiry = client.getTimeToExpirySeconds();
+            if (timeToExpiry < 3600) { // Less than 1 hour remaining
+                logger.info("Auth token expiring soon ({}h remaining), refreshing...", timeToExpiry / 3600);
+                client.authenticate();
+                logger.debug("Auth token refreshed successfully");
+            }
+        } catch (Exception e) {
+            logger.debug("Proactive auth token refresh failed: {}", e.getMessage());
+        }
+    }
+
+    /**
      * Re-fetch MQTT credentials and reconnect to prevent certificate expiry.
      * AWS IoT Core temporary certificates have a short TTL; without periodic
      * refresh the connection silently dies and realtime triggers stop working.
@@ -169,11 +198,18 @@ public class AnkerSolixAccountHandler extends BaseBridgeHandler implements MqttM
         }
 
         try {
-            if (!client.isAuthenticated()) {
-                client.authenticate();
-            }
+            // Always re-authenticate before MQTT refresh (not just if expired)
+            // This prevents race condition where token expires between
+            // isAuthenticated() check and getMqttInfo() call
+            client.authenticate();
+
             MqttInfoResponse mqttInfo = client.getMqttInfo();
             mqtt.reconnect(mqttInfo);
+            logger.info("MQTT credentials refreshed successfully");
+        } catch (AnkerSolixApiClient.AuthException e) {
+            logger.error("Authentication failed during MQTT refresh: {}", e.getMessage());
+            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
+                    "Failed to refresh MQTT: " + e.getMessage());
         } catch (Exception e) {
             logger.warn("Failed to refresh MQTT credentials: {}", e.getMessage());
         }

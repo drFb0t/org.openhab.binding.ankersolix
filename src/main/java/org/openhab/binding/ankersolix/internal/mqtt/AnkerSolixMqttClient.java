@@ -42,6 +42,7 @@ import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
+import org.openhab.binding.ankersolix.internal.api.RateLimiter;
 import org.openhab.binding.ankersolix.internal.api.dto.MqttInfoResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,16 +56,20 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
     private static final Logger logger = LoggerFactory.getLogger(AnkerSolixMqttClient.class);
     private static final int REALTIME_TRIGGER_INTERVAL_SECONDS = 120;
     private static final int REALTIME_TRIGGER_TIMEOUT_SECONDS = 180;
+    private static final int HEALTH_CHECK_INTERVAL_SECONDS = 300; // 5 minutes
 
     private final MqttMessageListener listener;
     private final MqttMessageParser parser;
     private final MqttCommandBuilder commandBuilder;
     private final ScheduledExecutorService scheduler;
     private final Gson gson;
+    private final RateLimiter mqttRateLimiter;
 
     private @Nullable MqttClient client;
     private final List<ScheduledFuture<?>> triggerJobs = new ArrayList<>();
+    private @Nullable ScheduledFuture<?> healthCheckJob;
     private @Nullable String appName;
+    private long lastSuccessfulSubscribe = System.currentTimeMillis();
 
     /** Tracks device subscriptions so they can be restored after reconnection. */
     private final List<DeviceSubscription> subscriptions = new ArrayList<>();
@@ -78,6 +83,7 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
         this.commandBuilder = new MqttCommandBuilder();
         this.scheduler = scheduler;
         this.gson = new Gson();
+        this.mqttRateLimiter = new RateLimiter();
     }
 
     /**
@@ -111,6 +117,9 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
 
         this.client = mqttClient;
         logger.info("MQTT connected to {} as {}", mqttInfo.endpointAddr, clientId);
+
+        // Start health check monitoring
+        startHealthCheck();
     }
 
     /**
@@ -146,6 +155,7 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
             throws MqttException {
         String topic = "dt/" + appName + "/" + productCode + "/" + deviceSn + "/#";
         mqttClient.subscribe(topic, 0);
+        recordSuccessfulSubscribe(); // Record successful subscription for health monitoring
         logger.debug("Subscribed to MQTT topic: {}", topic);
 
         sendRealtimeTrigger(deviceSn, productCode);
@@ -180,6 +190,8 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
     }
 
     public void disconnect() {
+        stopHealthCheck();
+
         for (ScheduledFuture<?> job : triggerJobs) {
             job.cancel(true);
         }
@@ -206,6 +218,77 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
     public boolean isConnected() {
         MqttClient mqttClient = this.client;
         return mqttClient != null && mqttClient.isConnected();
+    }
+
+    /**
+     * Starts periodic health check monitoring for MQTT connection.
+     * Alerts if disconnected for more than 5 minutes.
+     */
+    private void startHealthCheck() {
+        if (healthCheckJob != null) {
+            return; // Already running
+        }
+
+        lastSuccessfulSubscribe = System.currentTimeMillis();
+        healthCheckJob = scheduler.scheduleWithFixedDelay(this::performHealthCheck,
+                HEALTH_CHECK_INTERVAL_SECONDS, HEALTH_CHECK_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        logger.debug("MQTT health check monitoring started (interval: {} seconds)", HEALTH_CHECK_INTERVAL_SECONDS);
+    }
+
+    /**
+     * Stops periodic health check monitoring.
+     */
+    private void stopHealthCheck() {
+        if (healthCheckJob != null) {
+            healthCheckJob.cancel(false);
+            healthCheckJob = null;
+            logger.debug("MQTT health check monitoring stopped");
+        }
+    }
+
+    /**
+     * Performs health check verification of MQTT connection.
+     * If disconnected for > 5 minutes, logs ERROR to alert administrators.
+     */
+    private void performHealthCheck() {
+        try {
+            MqttClient mqttClient = this.client;
+            if (mqttClient == null) {
+                return; // Client not initialized yet
+            }
+
+            long timeSinceLastSubscribe = System.currentTimeMillis() - lastSuccessfulSubscribe;
+            long secondsSinceLastSubscribe = timeSinceLastSubscribe / 1000;
+
+            if (!mqttClient.isConnected()) {
+                if (secondsSinceLastSubscribe > 300) { // 5 minutes
+                    logger.error(
+                        "MQTT HEALTH CHECK FAILED: Connection disconnected for {} seconds. "
+                        + "Manual intervention may be required. Last successful connection: {} seconds ago.",
+                        secondsSinceLastSubscribe, secondsSinceLastSubscribe);
+                } else {
+                    logger.warn("MQTT connection is disconnected (recovering, {} seconds offline)",
+                        secondsSinceLastSubscribe);
+                }
+            } else if (secondsSinceLastSubscribe > 600) { // 10 minutes - stale connection
+                logger.warn(
+                    "MQTT HEALTH WARNING: Connected but no message received for {} seconds. "
+                    + "Device may not be sending data.",
+                    secondsSinceLastSubscribe);
+            } else {
+                logger.trace("MQTT health check OK: Connected, last activity {} seconds ago",
+                    secondsSinceLastSubscribe);
+            }
+        } catch (Exception e) {
+            logger.debug("Error performing MQTT health check: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Records successful subscription/message receipt for health monitoring.
+     */
+    protected void recordSuccessfulSubscribe() {
+        lastSuccessfulSubscribe = System.currentTimeMillis();
     }
 
     // --- Command methods ---
@@ -282,6 +365,9 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
         logger.trace("MQTT message on topic: {}, size: {} bytes", topic, message.getPayload().length);
 
         try {
+            // Record successful message receipt for health monitoring
+            recordSuccessfulSubscribe();
+
             String jsonStr = new String(message.getPayload(), StandardCharsets.UTF_8);
 
             JsonObject json = gson.fromJson(jsonStr, JsonObject.class);
@@ -342,6 +428,14 @@ public class AnkerSolixMqttClient implements MqttCallbackExtended {
     }
 
     private void publishCommand(String deviceSn, String productCode, byte[] binaryPayload) throws MqttException {
+        // Apply rate limiting to MQTT commands (same as REST API)
+        try {
+            mqttRateLimiter.acquire();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new MqttException(MqttException.REASON_CODE_CLIENT_NOT_CONNECTED);
+        }
+
         MqttClient mqttClient = this.client;
         String app = this.appName;
         if (mqttClient == null || !mqttClient.isConnected() || app == null) {

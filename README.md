@@ -25,6 +25,61 @@ Two data transport modes are supported:
 - You will need the **Site ID** and **Device Serial Number** from your Anker account (visible in the Anker app under device settings)
 - Internet connectivity (this is a cloud-based binding)
 
+## Security
+
+### Credential Handling
+
+The binding uses industry-standard security practices to protect your Anker account credentials:
+
+- **Password Encryption**: Your password is encrypted client-side using ECDH P-256 key exchange before transmission to the Anker API. The password is **never sent in plaintext**.
+- **Token-Based Authentication**: After login, the binding uses time-limited authentication tokens (24-hour TTL) for subsequent API calls. Your password is not re-transmitted after the initial login.
+- **TLS 1.2 Encryption**: All communication with the Anker cloud API and MQTT broker uses TLS 1.2 encryption.
+
+### Logging Security
+
+**⚠️ WARNING**: The binding includes optional **TRACE-level logging** for debugging network communications. When TRACE logging is enabled, sensitive information *may* appear in logs.
+
+**To protect your credentials:**
+
+1. **Do NOT enable TRACE logging in production** unless you are actively troubleshooting issues.
+2. **If you must enable TRACE logging:**
+   - Immediately **disable it after troubleshooting** 
+   - Check your openHAB logs for sensitive information and **rotate your Anker password** if credentials are exposed
+   - Consider using a temporary test account instead of your primary account
+
+3. **To enable TRACE logging** for debugging only:
+   ```
+   log:set TRACE org.openhab.binding.ankersolix
+   log:tail org.openhab.binding.ankersolix
+   ```
+
+4. **To disable TRACE logging:**
+   ```
+   log:set INFO org.openhab.binding.ankersolix
+   ```
+
+### MQTT Security
+
+When MQTT mode is enabled:
+
+- **TLS 1.2** is enforced for all MQTT connections to the Anker broker
+- **Client certificate authentication** is used (no username/password over MQTT)
+- Communication is end-to-end encrypted
+- Temporary MQTT credentials (2-hour TTL) are obtained from the Anker API before each MQTT session
+
+### Known Limitations
+
+- **No End-to-End Encryption**: The binding relies on Anker's API and infrastructure for encryption between your openHAB instance and the device. If this infrastructure is compromised, an attacker could potentially intercept data.
+- **Cloud Dependency**: This binding requires an active internet connection and Anker's cloud infrastructure. You cannot use this binding offline.
+- **Account Compromise Risk**: If your Anker account is compromised (e.g., weak password, phishing), an attacker could gain control of your Solarbank device through the cloud API.
+
+**Recommendations:**
+
+- Use a **strong, unique password** for your Anker account
+- Regularly **review logged-in devices** in your Anker account settings
+- Enable **two-factor authentication (2FA)** in your Anker account if available
+- Do **not share** your openHAB instance or credential configuration files with untrusted users
+
 ## Installation
 
 ### From a Pre-Built JAR

@@ -153,6 +153,24 @@ public class AnkerSolixAuth {
         return userId;
     }
 
+    /**
+     * Get remaining milliseconds until auth token expires.
+     * Returns negative value if already expired.
+     */
+    public long getTimeToExpiryMs() {
+        long nowSeconds = Instant.now().getEpochSecond();
+        return (tokenExpiresAt - nowSeconds) * 1000;
+    }
+
+    /**
+     * Get remaining seconds until auth token expires (60s grace period included).
+     * Returns negative value if already expired (considering grace period).
+     */
+    public long getSecondsToExpiry() {
+        long nowSeconds = Instant.now().getEpochSecond();
+        return tokenExpiresAt - nowSeconds - 60; // Grace period
+    }
+
     // --- Private helpers ---
 
     /**
